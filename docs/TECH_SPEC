@@ -1,0 +1,135 @@
+Project Name: TradeLog Pattern Analyzer(TPA)
+Objective: Automate the analysis of proprietary trading terminal logs to identify:
+
+    Precursors to Volatility: Microstructure events that precede "powerful short waves"(crashes).
+
+    Trend Consistency: Distinguish between "consistent directional moves" and "choppy/noisy" price action.
+    Core Technology: Python 3.10 +, Pandas, XGBoost.
+
+1. Data Pipeline Architecture
+
+The system follows a batch - processing ETL(Extract, Transform, Load) architecture optimized for tabular machine learning.
+1.1.Data Ingestion(Extract)
+
+Source: Flat text files(.log or.txt).
+
+    Format: Pipe - separated values(|).
+
+        Schema:
+Time | Symbol | Side | Price | RSI | Ratio | Clusters | Wall % | PnL | Metric_X
+
+1.2.Data Parsing(Transform)
+
+Raw string data must be converted into numerical features.
+Raw Field	Parsed Feature Name	Type	Parsing Logic
+Side	side_numeric	int	LONG = 1, SHORT = -1
+Clusters	buy_cluster	float	Split "35B:28A" by:, strip 'B'
+	sell_cluster	float	Split "35B:28A" by:, strip 'A'
+Wall % wall_strength	float	Strip %, convert to decimal(e.g., 0.87)
+Time	timestamp	datetime	Parse HH: MM:SS to generic datetime objects for rolling window calculations.
+2. Feature Engineering Specification
+
+This is the core logic for detecting the specific behaviors you defined.
+2.1.Behavior A: "Powerful Short Wave"(Crash Detection)
+
+Definition: A high - velocity price drop that occurs within a short time window.
+
+Engineered Features(Inputs):
+
+wall_velocity(Delta): The rate of change in Wall % over the last 3 ticks.
+
+    Logic: (Wall_Strength[t] - Wall_Strength[t - 3])
+
+Hypothesis: Rapid removal of walls(spoofing) precedes a crash.
+
+    cluster_imbalance: Net liquidity pressure.
+
+        Logic: buy_cluster - sell_cluster
+
+bid_depletion: Sudden drop in buy clusters.
+
+    Logic: (buy_cluster[t] - buy_cluster[t - 5])
+
+Target Variable(Label):
+
+is_crash_wave: Binary 1 or 0.
+
+Logic: If(Price[t + 5] - Price[t]) / Price[t] < -0.005(0.5 % drop in 5 ticks), then 1.
+
+2.2.Behavior B: "Consistent Price Movement"(Trend Quality)
+
+Definition: Price moving in one direction with low variance(smooth trend) vs.high variance(chop).
+
+Engineered Features(Inputs):
+
+price_velocity: First derivative of price.
+
+    Logic: Price[t] - Price[t - 1]
+
+price_acceleration: Second derivative of price.
+
+    Logic: (Price[t] - Price[t - 1]) - (Price[t - 1] - Price[t - 2])
+
+rolling_volatility: Standard Deviation over window N.
+
+    Logic: Price.rolling(window = 10).std()
+
+Usage: Low volatility + Negative Velocity = Consistent Bleed(Strong Trend).High Volatility = Chop.
+
+3. Model Configuration
+
+We will use XGBoost(Extreme Gradient Boosting) for its ability to handle non - linear relationships(e.g., "Wall % matters only when RSI > 70").
+3.1.Model A: Wave Predictor(Classification)
+
+Algorithm: XGBClassifier
+
+Objective: binary: logistic
+
+    Key Parameters:
+
+max_depth: 4(Shallow trees to prevent overfitting noise).
+
+    scale_pos_weight: High(to handle class imbalance, since "crashes" are rare).
+
+        learning_rate: 0.05
+
+3.2.Model B: Trend Consistency(Regression)
+
+Algorithm: XGBRegressor
+
+Objective: reg: squarederror
+
+Target: Predict Forward_Sharpe_Ratio(Risk - adjusted return over next N ticks).
+
+4. Implementation Logic(Python) example
+Python
+
+import pandas as pd
+import numpy as np
+import xgboost as xgb
+
+class MarketPatternDetector:
+    def __init__(self):
+self.model_wave = xgb.XGBClassifier(max_depth = 4, learning_rate = 0.05)
+        
+    def feature_engineering(self, df):
+        # 1. Parse Complex Strings
+df[['Buy_C', 'Sell_C']] = df['Clusters'].str.extract(r'(\d+)B:(\d+)A').astype(float)
+df['Wall_Num'] = df['Wall_Pct'].str.rstrip('%').astype(float)
+        
+        # 2. Velocity Features(The "Wave" Detectors)
+df['Wall_Delta'] = df['Wall_Num'].diff(3)  # Change over 3 ticks
+df['Liquidity_Imbalance'] = df['Buy_C'] - df['Sell_C']
+        
+        # 3. Consistency Features(The "Trend" Detectors)
+df['Volatility_10'] = df['Price'].rolling(10).std()
+df['RSI_Slope'] = df['RSI'].diff(3)
+
+return df.dropna()
+
+    def define_targets(self, df):
+        # Target A: Powerful Short Wave(Future price drop > 0.5 %)
+future_return = df['Price'].shift(-5) / df['Price'] - 1
+df['target_crash'] = (future_return < -0.005).astype(int)
+return df.dropna()
+
